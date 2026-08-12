@@ -15,16 +15,18 @@ The example app is a real (tiny) Todo app; the tests really exercise it.
 
 ## Projects
 
-| Project              | Path                        | Role                                     |
-| -------------------- | --------------------------- | ---------------------------------------- |
-| `@org/todo-app`      | `packages/todo-app`         | React + Vite app (the Todo UI)           |
-| `@org/todo-utils`    | `packages/todo-utils`       | Tiny helper library consumed by the app  |
-| `@org/todo-app-e2e`  | `packages/todo-app-e2e`     | Playwright e2e tests                     |
+| Project              | Path                        | Role                                                          |
+| -------------------- | --------------------------- | ------------------------------------------------------------- |
+| `@org/todo-app`      | `packages/todo-app`         | React + Vite app (the Todo UI)                                |
+| `@org/todo-utils`    | `packages/todo-utils`       | Tiny helper library consumed by the app                       |
+| `@org/todo-app-e2e`  | `packages/todo-app-e2e`     | Playwright e2e tests                                          |
+| `@org/big-lib`       | `packages/big-lib`          | **Generated** library (~260 files) for measuring vitest perf  |
 
 Custom tooling lives under `tools/`:
 
 - `tools/nx-playwright-per-test/` — custom Nx plugin (per-test Playwright atomizer + merge-reports)
 - `tools/nx-vitest-coverage/` — custom Nx plugin (per-project vitest coverage atomizer + istanbul merge)
+- `tools/gen-big-lib/` — script that emits `packages/big-lib` at a configurable size
 
 ---
 
@@ -176,6 +178,60 @@ distribute across machines; the merge is a fast pure-JS pass at the end.
 Spec discovery uses vitest's own `createVitest` +
 `getRelevantTestSpecifications` (same as `@nx/vitest`), so `include` /
 `exclude` in the vitest config is respected.
+
+---
+
+## 4. Vitest atomization performance — `@org/big-lib`
+
+`packages/big-lib` is a **generated** library — 60 features (component +
+logic + types + barrel), ~260 source files, 20 spec files with 320 tests
+total. It exists to make the per-invocation cost of vitest atomization
+visible at wall-clock scale, and to give you something concrete to point at
+when explaining the trade-off.
+
+Regenerate at any size:
+
+```sh
+# Defaults: 60 features, 20 specs, each spec imports 8 features
+node tools/gen-big-lib/generate.js
+
+# Dial it up: 200 features, 60 specs, each spec imports 15 features
+BIG_LIB_FEATURES=200 BIG_LIB_SPECS=60 BIG_LIB_IMPORTS=15 \
+  node tools/gen-big-lib/generate.js
+```
+
+### Measured on this box (Apple silicon, defaults, cold)
+
+| Scenario                                                     | Wall time |
+| ------------------------------------------------------------ | --------: |
+| `nx run @org/big-lib:test` (holistic, no coverage)           |     ~3.4s |
+| `nx run @org/big-lib:test-cov --parallel=1` (atomized, cov)  |    ~31.5s |
+| Same, re-run with warm fs cache                              |    ~31.7s |
+| One `test-cov--<spec>` in isolation                          |     ~2.0s |
+
+Take-aways for a client evaluating "should we atomize vitest per file?":
+
+- **The per-invocation floor is real and hard.** Each `vitest run` invocation
+  pays ~1–2s for node startup + vitest bootstrap + Vite server creation +
+  plugin resolution + jsdom setup, regardless of how many tests it runs.
+  Multiplied by N specs, that's ~N × 1.5s of unavoidable overhead.
+- **`experimental.fsModuleCache: true` caches transformed user source across
+  invocations**, but on this shape of code it only shaves a small fraction —
+  because per-spec transform time isn't the dominant cost at this scale.
+  Where it will matter: very large shared graphs (deep React trees, big TS
+  types, SFC compilers) reachable from every spec. Turn it on; measure.
+- **`--coverage` compounds the problem.** V8's `convertCoverage` step
+  re-invokes the vitest transform pipeline once per covered file, per
+  invocation. On atomized runs that's N × per-file remap. Cache stitching
+  (our `test-cov--merge`) is still worth doing, but the underlying cost
+  isn't free.
+- **Sweet spot for atomization:** coarser than per-file. A few shards
+  (say 4–8) via `--shard` across parallel processes amortizes the
+  per-invocation floor much better than 100+ per-file targets do.
+
+See the earlier investigation in the commit history for source citations
+(`vitest/dist/chunks/cli-api.*.js`, `@vitest/coverage-v8/dist/provider.js`)
+explaining why the cost is inherent.
 
 ---
 

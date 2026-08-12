@@ -8,6 +8,12 @@
     },
     {
       "path": "./packages/todo-utils"
+    },
+    {
+      "path": "./packages/todo-app-e2e/packages/big-lib"
+    },
+    {
+      "path": "./packages/big-lib"
     }
   ],
   "compilerOptions": {}
