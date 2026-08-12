@@ -42,8 +42,7 @@
     "vitest": "~4.1.0"
   },
   "workspaces": [
-    "packages/*",
-    "packages/todo-app-e2e/packages/*"
+    "packages/*"
   ],
   "dependencies": {
     "react": "^19.0.0",
