@@ -65,11 +65,7 @@
       }
     }
   ],
-<<<<<<< HEAD
   "nxCloudId": "6a79f6814750a8652e3c94a9",
-  "analytics": true
-=======
-  "nxCloudId": "6a79f5658fe37cd57fb7ac54",
   "analytics": true,
   "targetDefaults": {
     "test": {
@@ -93,5 +89,4 @@
       }
     }
   }
->>>>>>> ea3c698 (Add demos: build-then-serve e2e, per-test Playwright atomizer, per-project vitest coverage stitching)
 }
