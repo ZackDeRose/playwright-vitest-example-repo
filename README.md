@@ -183,55 +183,104 @@ Spec discovery uses vitest's own `createVitest` +
 
 ## 4. Vitest atomization performance — `@org/big-lib`
 
-`packages/big-lib` is a **generated** library — 60 features (component +
-logic + types + barrel), ~260 source files, 20 spec files with 320 tests
-total. It exists to make the per-invocation cost of vitest atomization
-visible at wall-clock scale, and to give you something concrete to point at
-when explaining the trade-off.
+`packages/big-lib` is a **generated** library that exists so we can measure
+vitest atomization overhead — specifically, whether
+`experimental.fsModuleCache` actually rescues per-file atomization.
 
-Regenerate at any size:
+The generator (`tools/gen-big-lib/generate.js`) is idempotent and tunable
+via env vars:
+
+| Env var                | Default | Effect                                                                                                                                        |
+| ---------------------- | ------: | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BIG_LIB_FEATURES`     |    `60` | Number of self-contained feature modules (each = component.tsx + logic.ts + types.ts + hooks.ts + index).                                     |
+| `BIG_LIB_SPECS`        |    `20` | Number of spec files.                                                                                                                          |
+| `BIG_LIB_IMPORTS`      |     `8` | Features each spec directly imports.                                                                                                          |
+| `BIG_LIB_CROSS_LINKS`  |     `3` | Features each feature cross-imports from — adds depth to the graph.                                                                          |
+| `BIG_LIB_SHARED_MODS`  |     `8` | Modules in the shared layer (kernel + shared-01…). Every feature imports from every shared module.                                            |
+| `BIG_LIB_LOC_MULT`     |     `1` | Multiplier for per-component padding (row helpers, JSX volume).                                                                                |
+
+`packages/big-lib/vite.config.mts` also honors `VITEST_FS_CACHE=0` to
+disable the fs cache for A/B measurements without editing the config.
+
+### The measurements that actually matter
+
+Empirically, the fs cache's contribution depends heavily on how much
+per-spec transform work exists. Numbers taken on an Apple silicon laptop:
+
+**Default scale** (60 features, 20 specs, 8 imports/spec, 3 cross-links, 8 shared, LOC×1):
+
+Single spec, OS filesystem cache warm both times, only fs cache toggled:
+
+| fs cache | Wall  | vitest total | transform |
+| -------- | ----: | -----------: | --------: |
+| present  | 1.39s |          ~450ms |     37ms |
+| deleted  | 1.51s |         ~550ms |    ~150ms |
+
+~120 ms per invocation. Real but modest.
+
+**Cranked scale** (`BIG_LIB_FEATURES=150 BIG_LIB_SPECS=30 BIG_LIB_IMPORTS=25 BIG_LIB_CROSS_LINKS=8 BIG_LIB_SHARED_MODS=20 BIG_LIB_LOC_MULT=3` — 750 feature files, 22 shared, 1500 tests):
+
+Single spec, OS cache warm, only fs cache toggled:
+
+| fs cache | Wall  | vitest total | transform |
+| -------- | ----: | -----------: | --------: |
+| present  | 1.50s |          605ms |     86ms |
+| deleted  | 2.04s |         1130ms |    568ms |
+
+~540 ms per invocation. On the whole 30-spec sequential loop:
+
+| fs cache | Loop wall |
+| -------- | --------: |
+| enabled  |     49.2s |
+| disabled |     61.8s |
+
+**~12.6 s (~20%) saved.**
+
+Reproduce yourself:
 
 ```sh
-# Defaults: 60 features, 20 specs, each spec imports 8 features
-node tools/gen-big-lib/generate.js
-
-# Dial it up: 200 features, 60 specs, each spec imports 15 features
-BIG_LIB_FEATURES=200 BIG_LIB_SPECS=60 BIG_LIB_IMPORTS=15 \
+BIG_LIB_FEATURES=150 BIG_LIB_SPECS=30 BIG_LIB_IMPORTS=25 \
+BIG_LIB_CROSS_LINKS=8 BIG_LIB_SHARED_MODS=20 BIG_LIB_LOC_MULT=3 \
   node tools/gen-big-lib/generate.js
+
+cd packages/big-lib
+rm -rf ../../node_modules/.experimental-vitest-cache
+
+time (for i in $(seq 1 30); do
+  s=$(printf 'spec-%04d' $i)
+  npx vitest run src/lib/generated/specs/$s.spec.tsx > /dev/null 2>&1
+done)
+
+rm -rf ../../node_modules/.experimental-vitest-cache
+time (for i in $(seq 1 30); do
+  s=$(printf 'spec-%04d' $i)
+  VITEST_FS_CACHE=0 npx vitest run src/lib/generated/specs/$s.spec.tsx > /dev/null 2>&1
+done)
 ```
 
-### Measured on this box (Apple silicon, defaults, cold)
+### What this means for the "should we atomize vitest?" question
 
-| Scenario                                                     | Wall time |
-| ------------------------------------------------------------ | --------: |
-| `nx run @org/big-lib:test` (holistic, no coverage)           |     ~3.4s |
-| `nx run @org/big-lib:test-cov --parallel=1` (atomized, cov)  |    ~31.5s |
-| Same, re-run with warm fs cache                              |    ~31.7s |
-| One `test-cov--<spec>` in isolation                          |     ~2.0s |
-
-Take-aways for a client evaluating "should we atomize vitest per file?":
-
-- **The per-invocation floor is real and hard.** Each `vitest run` invocation
-  pays ~1–2s for node startup + vitest bootstrap + Vite server creation +
-  plugin resolution + jsdom setup, regardless of how many tests it runs.
-  Multiplied by N specs, that's ~N × 1.5s of unavoidable overhead.
-- **`experimental.fsModuleCache: true` caches transformed user source across
-  invocations**, but on this shape of code it only shaves a small fraction —
-  because per-spec transform time isn't the dominant cost at this scale.
-  Where it will matter: very large shared graphs (deep React trees, big TS
-  types, SFC compilers) reachable from every spec. Turn it on; measure.
-- **`--coverage` compounds the problem.** V8's `convertCoverage` step
+- **There is a hard per-invocation floor** (~1s at this scale — node
+  startup + vitest bootstrap + Vite server creation + plugin resolution +
+  jsdom setup). No cache eliminates it.
+- **`experimental.fsModuleCache` helps in proportion to how much
+  transform work is happening per spec.** At small scale it's noise; on
+  large shared graphs with deep type surfaces and JSX-heavy trees it
+  materially wins (~20% here at cranked defaults).
+- **`--coverage` compounds atomization cost.** V8's `convertCoverage` step
   re-invokes the vitest transform pipeline once per covered file, per
-  invocation. On atomized runs that's N × per-file remap. Cache stitching
-  (our `test-cov--merge`) is still worth doing, but the underlying cost
-  isn't free.
-- **Sweet spot for atomization:** coarser than per-file. A few shards
-  (say 4–8) via `--shard` across parallel processes amortizes the
-  per-invocation floor much better than 100+ per-file targets do.
+  invocation — the fs cache reduces some of this repeated work, but the
+  per-file remap is still per-invocation.
+- **Sweet spot for atomization is coarser than per-file.** Sharding
+  (`--shard`) across a few processes amortizes the per-invocation floor
+  much better than per-file targets. Per-file makes sense when you need
+  Nx Agent–grade retry granularity or flakiness isolation, not for pure
+  wall-clock speed.
 
-See the earlier investigation in the commit history for source citations
-(`vitest/dist/chunks/cli-api.*.js`, `@vitest/coverage-v8/dist/provider.js`)
-explaining why the cost is inherent.
+Source-code investigation (per-invocation vitest cost, what's cached,
+coverage-v8's remap step) lives in the git history — see the commit that
+adds this section for citations into `vitest/dist/chunks/cli-api.*.js` and
+`@vitest/coverage-v8/dist/provider.js`.
 
 ---
 

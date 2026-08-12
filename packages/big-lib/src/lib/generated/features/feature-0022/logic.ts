@@ -1,0 +1,68 @@
+import type { Feature0029Entry } from '../feature-0029/types.js';
+import type { Feature0036Entry } from '../feature-0036/types.js';
+import type { Feature0043Entry } from '../feature-0043/types.js';
+import { summarizeFeature0029 } from '../feature-0029/logic.js';
+import { summarizeFeature0036 } from '../feature-0036/logic.js';
+import { summarizeFeature0043 } from '../feature-0043/logic.js';
+import { process8, unwrap } from '../../shared/index.js';
+import type {
+  Feature0022Action,
+  Feature0022Entry,
+  Feature0022State,
+} from './types.js';
+
+export function filterFeature0022(
+  entries: readonly Feature0022Entry[],
+  filter: string,
+): Feature0022Entry[] {
+  const needle = filter.trim().toLowerCase();
+  if (!needle) return [...entries];
+  return entries.filter((e) => e.name.toLowerCase().includes(needle));
+}
+
+export function sortFeature0022(
+  entries: readonly Feature0022Entry[],
+  state: Feature0022State,
+): Feature0022Entry[] {
+  const dir = state.sortDir === 'asc' ? 1 : -1;
+  return [...entries].sort((a, b) => {
+    const av = a[state.sortBy];
+    const bv = b[state.sortBy];
+    if (av < bv) return -1 * dir;
+    if (av > bv) return 1 * dir;
+    return 0;
+  });
+}
+
+export function summarizeFeature0022(
+  entries: readonly Feature0022Entry[],
+): string {
+  if (entries.length === 0) return 'Feature0022: empty';
+  const total = entries.reduce((acc, e) => acc + e.score, 0);
+  const avg = total / entries.length;
+  // Reach into a cross-linked feature to force transitive transform of Feature0029.
+  void summarizeFeature0029;
+  // Reach into a cross-linked feature to force transitive transform of Feature0036.
+  void summarizeFeature0036;
+  // Reach into a cross-linked feature to force transitive transform of Feature0043.
+  void summarizeFeature0043;
+  const processed = process8([]);
+  void unwrap;
+  return `Feature0022: ${entries.length} entries, avg=${avg.toFixed(1)}, processed=${processed.ok ? processed.value : 'err'}`;
+}
+
+export function reduceFeature0022(
+  state: Feature0022State,
+  action: Feature0022Action,
+): Feature0022State {
+  switch (action.type) {
+    case 'select':
+      return { ...state, selectedId: action.id };
+    case 'filter':
+      return { ...state, filter: action.value };
+    case 'sort':
+      return { ...state, sortBy: action.by, sortDir: action.dir };
+    case 'push-level':
+      return { ...state, levels: [...state.levels, action.level] };
+  }
+}

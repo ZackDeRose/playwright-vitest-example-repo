@@ -1,11 +1,13 @@
-import { makeEntry, type Entry } from './shared/registry.js';
+import type { Brand } from './shared/index.js';
 
-export function seedEntries(prefix: string, count: number): Entry[] {
-  const entries: Entry[] = [];
+export function seedEntries<T extends { id: Brand<string, string> }>(
+  make: (i: number, name: string, score: number) => T,
+  count: number,
+  prefix: string,
+): T[] {
+  const out: T[] = [];
   for (let i = 0; i < count; i++) {
-    entries.push(
-      makeEntry(prefix, i, `Entry ${i}`, ((i * 13 + prefix.length * 7) % 100)),
-    );
+    out.push(make(i, `${prefix} entry ${i}`, (i * 13 + prefix.length * 7) % 100));
   }
-  return entries;
+  return out;
 }

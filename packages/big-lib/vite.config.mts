@@ -61,6 +61,6 @@ export default defineConfig(() => ({
         'src/test-setup.ts',
       ],
     },
-    experimental: { fsModuleCache: true },
+    experimental: { fsModuleCache: process.env['VITEST_FS_CACHE'] !== '0' },
   },
 }));
