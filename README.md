@@ -204,43 +204,39 @@ disable the fs cache for A/B measurements without editing the config.
 
 ### The measurements that actually matter
 
-Empirically, the fs cache's contribution depends heavily on how much
-per-spec transform work exists. Numbers taken on an Apple silicon laptop:
+The fs cache's contribution scales with per-spec transform work. Same
+machine (Apple silicon), same 30 (or 20) sequential per-spec vitest
+invocations, only difference is `VITEST_FS_CACHE=0` on the "off" runs:
 
-**Default scale** (60 features, 20 specs, 8 imports/spec, 3 cross-links, 8 shared, LOC×1):
+| Scale     | Files | Tests | Loop, cache ON | Loop, cache OFF | Savings | % faster |
+| --------- | ----: | ----: | -------------: | --------------: | ------: | -------: |
+| Defaults  |   334 |   320 |   32.1s (×20) |          38.1s |    6.0s |     16 % |
+| Cranked   |   806 |  1500 |   49.2s (×30) |          61.8s |   12.6s |     20 % |
+| **Mega**  |  1596 |  4800 |   66.5s (×30) |         134.0s | **67.5s** | **50 %** |
 
-Single spec, OS filesystem cache warm both times, only fs cache toggled:
+The isolated per-invocation contribution (same spec, OS filesystem cache
+warm both times, only fs cache toggled — the cleanest measure of what the
+cache does per run):
 
-| fs cache | Wall  | vitest total | transform |
-| -------- | ----: | -----------: | --------: |
-| present  | 1.39s |          ~450ms |     37ms |
-| deleted  | 1.51s |         ~550ms |    ~150ms |
+| Scale    | wall, fs cache present | wall, fs cache deleted | per-invocation savings |
+| -------- | ---------------------: | ---------------------: | ---------------------: |
+| Defaults |                  1.39s |                  1.51s |                ~120 ms |
+| Cranked  |                  1.50s |                  2.04s |                ~540 ms |
+| Mega     |                  2.00s |                  4.08s |               **~2.1 s** |
 
-~120 ms per invocation. Real but modest.
+At mega scale the cache LITERALLY halves per-invocation wall time.
 
-**Cranked scale** (`BIG_LIB_FEATURES=150 BIG_LIB_SPECS=30 BIG_LIB_IMPORTS=25 BIG_LIB_CROSS_LINKS=8 BIG_LIB_SHARED_MODS=20 BIG_LIB_LOC_MULT=3` — 750 feature files, 22 shared, 1500 tests):
+Scale definitions:
 
-Single spec, OS cache warm, only fs cache toggled:
+- **Defaults**: 60 features, 20 specs, 8 imports/spec, 3 cross-links, 8 shared, LOC×1
+- **Cranked**: `BIG_LIB_FEATURES=150 BIG_LIB_SPECS=30 BIG_LIB_IMPORTS=25 BIG_LIB_CROSS_LINKS=8 BIG_LIB_SHARED_MODS=20 BIG_LIB_LOC_MULT=3`
+- **Mega**:    `BIG_LIB_FEATURES=300 BIG_LIB_SPECS=30 BIG_LIB_IMPORTS=80 BIG_LIB_CROSS_LINKS=20 BIG_LIB_SHARED_MODS=60 BIG_LIB_LOC_MULT=10`  (17 MB of source, 4800 tests)
 
-| fs cache | Wall  | vitest total | transform |
-| -------- | ----: | -----------: | --------: |
-| present  | 1.50s |          605ms |     86ms |
-| deleted  | 2.04s |         1130ms |    568ms |
-
-~540 ms per invocation. On the whole 30-spec sequential loop:
-
-| fs cache | Loop wall |
-| -------- | --------: |
-| enabled  |     49.2s |
-| disabled |     61.8s |
-
-**~12.6 s (~20%) saved.**
-
-Reproduce yourself:
+Reproduce (regen at mega, then loop cache-on vs cache-off):
 
 ```sh
-BIG_LIB_FEATURES=150 BIG_LIB_SPECS=30 BIG_LIB_IMPORTS=25 \
-BIG_LIB_CROSS_LINKS=8 BIG_LIB_SHARED_MODS=20 BIG_LIB_LOC_MULT=3 \
+BIG_LIB_FEATURES=300 BIG_LIB_SPECS=30 BIG_LIB_IMPORTS=80 \
+BIG_LIB_CROSS_LINKS=20 BIG_LIB_SHARED_MODS=60 BIG_LIB_LOC_MULT=10 \
   node tools/gen-big-lib/generate.js
 
 cd packages/big-lib
@@ -260,22 +256,23 @@ done)
 
 ### What this means for the "should we atomize vitest?" question
 
-- **There is a hard per-invocation floor** (~1s at this scale — node
-  startup + vitest bootstrap + Vite server creation + plugin resolution +
-  jsdom setup). No cache eliminates it.
-- **`experimental.fsModuleCache` helps in proportion to how much
-  transform work is happening per spec.** At small scale it's noise; on
-  large shared graphs with deep type surfaces and JSX-heavy trees it
-  materially wins (~20% here at cranked defaults).
-- **`--coverage` compounds atomization cost.** V8's `convertCoverage` step
-  re-invokes the vitest transform pipeline once per covered file, per
-  invocation — the fs cache reduces some of this repeated work, but the
-  per-file remap is still per-invocation.
+- **There is a hard per-invocation floor** (~1 s — node startup + vitest
+  bootstrap + Vite server creation + plugin resolution + jsdom setup).
+  No cache eliminates it.
+- **`experimental.fsModuleCache` scales with per-spec transform work.**
+  Small projects: 15–20 % faster (nice-to-have). Large projects with deep
+  shared graphs and JSX-heavy trees: **cache halves per-invocation wall
+  time** at mega scale. Turn it on; the beta caveat is real but the
+  ceiling is high enough on real projects to be worth the risk.
+- **`--coverage` compounds atomization cost.** V8's `convertCoverage`
+  step re-invokes the vitest transform pipeline once per covered file,
+  per invocation. The fs cache reduces the transforms feeding into it,
+  but the per-file remap is still per-invocation.
 - **Sweet spot for atomization is coarser than per-file.** Sharding
   (`--shard`) across a few processes amortizes the per-invocation floor
-  much better than per-file targets. Per-file makes sense when you need
-  Nx Agent–grade retry granularity or flakiness isolation, not for pure
-  wall-clock speed.
+  much better than per-file targets. Per-file atomization makes sense
+  when you need Nx Agent–grade retry granularity or flakiness isolation,
+  not for raw wall-clock speed.
 
 Source-code investigation (per-invocation vitest cost, what's cached,
 coverage-v8's remap step) lives in the git history — see the commit that
