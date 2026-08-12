@@ -8,6 +8,9 @@
     },
     {
       "path": "./packages/todo-utils"
+    },
+    {
+      "path": "./packages/big-lib"
     }
   ],
   "compilerOptions": {}

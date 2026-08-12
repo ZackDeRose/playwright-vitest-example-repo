@@ -54,7 +54,7 @@ export default defineConfig(() => ({
     coverage: {
       provider: 'v8' as const,
       include: ['src/**/*.ts'],
-      exclude: ['src/**/*.{spec,test}.ts', 'src/index.ts'],
+      exclude: ['src/**/*.{spec,test}.ts', 'src/**/index.ts'],
     },
   },
 }));

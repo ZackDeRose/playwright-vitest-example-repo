@@ -25,6 +25,19 @@ describe('App', () => {
     expect(screen.getByTestId('remaining-count')).toHaveTextContent('1 left');
   });
 
+  it('removes a todo via the × button', () => {
+    render(<App />);
+    fireEvent.change(screen.getByTestId('new-todo-input'), {
+      target: { value: 'delete me' },
+    });
+    fireEvent.click(screen.getByTestId('add-todo'));
+    expect(screen.getAllByTestId('todo-item')).toHaveLength(1);
+
+    fireEvent.click(screen.getByTestId('remove-todo'));
+    expect(screen.queryAllByTestId('todo-item')).toHaveLength(0);
+    expect(screen.getByTestId('remaining-count')).toHaveTextContent('0 left');
+  });
+
   it('filters between active and completed', () => {
     render(<App />);
     for (const value of ['first', 'second']) {
