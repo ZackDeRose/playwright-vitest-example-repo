@@ -2,17 +2,16 @@ import { useCallback } from 'react';
 import { useFeature0058 } from './hooks.js';
 import type {
   Feature0058Entry,
-  Feature0058Id,
   Feature0058Props,
 } from './types.js';
 
 
-function Feature0058Row0({ entry, onPick }: { entry: Feature0058Entry; onPick?: (id: Feature0058Id) => void }) {
+function Feature0058Row0({ entry, onPick }: { entry: Feature0058Entry; onPick?: (entry: Feature0058Entry) => void }) {
   return (
     <li data-testid="feature-0058-row-0" data-variant={entry.variant}>
       <button
         type="button"
-        onClick={() => onPick?.(entry.id)}
+        onClick={() => onPick?.(entry)}
         aria-label={`Row 0 for ${entry.name}`}
       >
         <span data-testid="feature-0058-row-0-name">{entry.name}</span>
@@ -24,12 +23,12 @@ function Feature0058Row0({ entry, onPick }: { entry: Feature0058Entry; onPick?: 
 }
 
 
-function Feature0058Row1({ entry, onPick }: { entry: Feature0058Entry; onPick?: (id: Feature0058Id) => void }) {
+function Feature0058Row1({ entry, onPick }: { entry: Feature0058Entry; onPick?: (entry: Feature0058Entry) => void }) {
   return (
     <li data-testid="feature-0058-row-1" data-variant={entry.variant}>
       <button
         type="button"
-        onClick={() => onPick?.(entry.id)}
+        onClick={() => onPick?.(entry)}
         aria-label={`Row 1 for ${entry.name}`}
       >
         <span data-testid="feature-0058-row-1-name">{entry.name}</span>
@@ -41,12 +40,12 @@ function Feature0058Row1({ entry, onPick }: { entry: Feature0058Entry; onPick?: 
 }
 
 
-function Feature0058Row2({ entry, onPick }: { entry: Feature0058Entry; onPick?: (id: Feature0058Id) => void }) {
+function Feature0058Row2({ entry, onPick }: { entry: Feature0058Entry; onPick?: (entry: Feature0058Entry) => void }) {
   return (
     <li data-testid="feature-0058-row-2" data-variant={entry.variant}>
       <button
         type="button"
-        onClick={() => onPick?.(entry.id)}
+        onClick={() => onPick?.(entry)}
         aria-label={`Row 2 for ${entry.name}`}
       >
         <span data-testid="feature-0058-row-2-name">{entry.name}</span>
@@ -58,12 +57,12 @@ function Feature0058Row2({ entry, onPick }: { entry: Feature0058Entry; onPick?: 
 }
 
 
-function Feature0058Row3({ entry, onPick }: { entry: Feature0058Entry; onPick?: (id: Feature0058Id) => void }) {
+function Feature0058Row3({ entry, onPick }: { entry: Feature0058Entry; onPick?: (entry: Feature0058Entry) => void }) {
   return (
     <li data-testid="feature-0058-row-3" data-variant={entry.variant}>
       <button
         type="button"
-        onClick={() => onPick?.(entry.id)}
+        onClick={() => onPick?.(entry)}
         aria-label={`Row 3 for ${entry.name}`}
       >
         <span data-testid="feature-0058-row-3-name">{entry.name}</span>
@@ -79,12 +78,11 @@ export function Feature0058({ label, entries, onSelect }: Feature0058Props) {
   const { state, visible, summary, setFilter, select } = useFeature0058(entries);
 
   const handlePick = useCallback(
-    (id: Feature0058Id) => {
-      select(id);
-      const entry = entries.find((e) => e.id === id);
-      if (entry) onSelect?.(entry);
+    (entry: Feature0058Entry) => {
+      select(entry.id);
+      onSelect?.(entry);
     },
-    [select, onSelect, entries],
+    [select, onSelect],
   );
 
   return (

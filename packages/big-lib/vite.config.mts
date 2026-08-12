@@ -57,8 +57,10 @@ export default defineConfig(() => ({
       include: ['src/**/*.{ts,tsx}'],
       exclude: [
         'src/**/*.{spec,test}.{ts,tsx}',
-        'src/index.ts',
         'src/test-setup.ts',
+        // Barrels only re-export — no runtime code, excluding them keeps
+        // the coverage denominator honest.
+        'src/**/index.ts',
       ],
     },
     // Point the fs cache at a location INSIDE the project (rather than

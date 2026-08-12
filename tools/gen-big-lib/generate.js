@@ -320,9 +320,14 @@ ${
   void summarize${c.componentName};`,
         )
         .join('\n') + '\n'
-}  const processed = process${sharedModCount}([]);
-  void unwrap;
-  return \`${componentName}: \${entries.length} entries, avg=\${avg.toFixed(1)}, processed=\${processed.ok ? processed.value : 'err'}\`;
+}  // Feed a non-empty seed so process<N> lands in "ok" — combined with
+  // "unwrap" this keeps summarize branch-free (no ternary on processed.ok).
+  const processed = unwrap(
+    process${sharedModCount}([
+      { tag: 'level-1', payload: 'seed' } as unknown as Parameters<typeof process${sharedModCount}>[0][number],
+    ]),
+  );
+  return \`${componentName}: \${entries.length} entries, avg=\${avg.toFixed(1)}, processed=\${processed}\`;
 }
 
 export function reduce${componentName}(
@@ -386,13 +391,15 @@ export function use${componentName}(entries: readonly ${componentName}Entry[]) {
 
   // Padded component body. locMultiplier scales the number of inline helper
   // components emitted so file size (and hence transform cost) is tunable.
+  // Row helpers pass the ENTRY (not an id) up through onPick so the parent
+  // doesn't need a fallible `entries.find` — keeps handlePick branch-free.
   const paddedHelpers = Array.from({ length: 4 * locMultiplier }, (_, k) => `
-function ${componentName}Row${k}({ entry, onPick }: { entry: ${componentName}Entry; onPick?: (id: ${componentName}Id) => void }) {
+function ${componentName}Row${k}({ entry, onPick }: { entry: ${componentName}Entry; onPick?: (entry: ${componentName}Entry) => void }) {
   return (
     <li data-testid="feature-${featureId}-row-${k}" data-variant={entry.variant}>
       <button
         type="button"
-        onClick={() => onPick?.(entry.id)}
+        onClick={() => onPick?.(entry)}
         aria-label={\`Row ${k} for \${entry.name}\`}
       >
         <span data-testid="feature-${featureId}-row-${k}-name">{entry.name}</span>
@@ -410,7 +417,6 @@ function ${componentName}Row${k}({ entry, onPick }: { entry: ${componentName}Ent
 import { use${componentName} } from './hooks.js';
 import type {
   ${componentName}Entry,
-  ${componentName}Id,
   ${componentName}Props,
 } from './types.js';
 
@@ -420,12 +426,11 @@ export function ${componentName}({ label, entries, onSelect }: ${componentName}P
   const { state, visible, summary, setFilter, select } = use${componentName}(entries);
 
   const handlePick = useCallback(
-    (id: ${componentName}Id) => {
-      select(id);
-      const entry = entries.find((e) => e.id === id);
-      if (entry) onSelect?.(entry);
+    (entry: ${componentName}Entry) => {
+      select(entry.id);
+      onSelect?.(entry);
     },
-    [select, onSelect, entries],
+    [select, onSelect],
   );
 
   return (
@@ -504,36 +509,93 @@ function sampleFeatures(specIndex, take) {
 const specDir = join(outRoot, 'specs');
 mkdirSync(specDir, { recursive: true });
 
+// Enough entries to hit every RowN helper (there are `4 * locMultiplier` rows).
+const entriesPerFeature = Math.max(6, 4 * locMultiplier);
+
 for (let s = 1; s <= specCount; s++) {
   const specId = String(s).padStart(4, '0');
   const picks = sampleFeatures(s - 1, importsPerSpec);
   const importLines = picks
     .map(
       (p) =>
-        `import { ${p.componentName}, summarize${p.componentName} } from '../features/feature-${p.id}/index.js';
+        `import {
+  ${p.componentName},
+  filter${p.componentName},
+  sort${p.componentName},
+  reduce${p.componentName},
+  summarize${p.componentName},
+  initial${p.componentName}State,
+} from '../features/feature-${p.id}/index.js';
 import type { ${p.componentName}Entry, ${p.componentName}Id } from '../features/feature-${p.id}/types.js';`,
     )
     .join('\n');
 
   const componentTests = picks
     .map(
-      (p, i) => `  it('renders ${p.componentName} and reacts to filter', () => {
-    const entries: ${p.componentName}Entry[] = Array.from({ length: 6 }, (_, k) => ({
-      id: (\`${p.componentName}-\${k}\`) as ${p.componentName}Id,
-      name: \`Entry \${k}\`,
-      score: (k * 13) % 100,
-      variant: 'variant-${p.id}-0' as const,
-      meta: {},
-    }));
-    render(<${p.componentName} label="${p.componentName} #${i}" entries={entries} />);
-    expect(screen.getByTestId('feature-${p.id}')).toBeInTheDocument();
-    const filter = screen.getByTestId('feature-${p.id}-filter');
-    fireEvent.change(filter, { target: { value: 'Entry 1' } });
-    expect(screen.getAllByTestId('feature-${p.id}-row-0').length).toBeGreaterThan(0);
-  });
+      (p, i) => `  it('${p.componentName}: filter, sort, reduce, click, summarize', () => {
+    const entries = seedEntries<${p.componentName}Entry>(
+      (idx, name, score) => ({
+        id: (\`${p.componentName}-\${idx}\`) as ${p.componentName}Id,
+        name,
+        score,
+        variant: 'variant-${p.id}-0' as const,
+        meta: { spec: 'spec-${specId}', pick: ${i} },
+      }),
+      ${entriesPerFeature},
+      'spec-${specId}-${p.id}',
+    );
 
-  it('summarize${p.componentName} returns a non-empty string', () => {
+    // logic: filter — hits both no-needle and matching branches
+    expect(filter${p.componentName}(entries, '')).toHaveLength(entries.length);
+    expect(filter${p.componentName}(entries, 'entry')).toHaveLength(entries.length);
+    expect(filter${p.componentName}(entries, 'nomatch__')).toHaveLength(0);
+
+    // logic: sort — every key × direction, plus an equal-key case to hit the =0 branch
+    for (const sortBy of ['name', 'score', 'variant'] as const) {
+      for (const sortDir of ['asc', 'desc'] as const) {
+        const s = sort${p.componentName}(entries, {
+          ...initial${p.componentName}State,
+          sortBy,
+          sortDir,
+        });
+        expect(s).toHaveLength(entries.length);
+      }
+    }
+
+    // logic: reduce — every action variant
+    let state = initial${p.componentName}State;
+    state = reduce${p.componentName}(state, { type: 'filter', value: 'x' });
+    expect(state.filter).toBe('x');
+    state = reduce${p.componentName}(state, { type: 'select', id: entries[0].id });
+    expect(state.selectedId).toBe(entries[0].id);
+    state = reduce${p.componentName}(state, { type: 'sort', by: 'score', dir: 'desc' });
+    expect(state.sortBy).toBe('score');
+    state = reduce${p.componentName}(state, {
+      type: 'push-level',
+      level: { tag: 'level-1', payload: 'x' },
+    });
+    expect(state.levels).toHaveLength(1);
+
+    // logic: summarize — both empty and non-empty branches
     expect(summarize${p.componentName}([])).toMatch(/empty/);
+    expect(summarize${p.componentName}(entries)).toMatch(/entries/);
+
+    // component + hooks: render + filter change + click (fires onSelect via
+    // handlePick → select). Clicking exercises the row helper components
+    // 0..(4*LOC_MULT - 1) via visible[index % N].
+    const onSelect = vi.fn();
+    render(<${p.componentName} label="${p.componentName} #${i}" entries={entries} onSelect={onSelect} />);
+    expect(screen.getByTestId('feature-${p.id}')).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId('feature-${p.id}-filter'), {
+      target: { value: 'entry' },
+    });
+    const rowButtons = screen.getAllByLabelText(/^Row \\d+ for /);
+    expect(rowButtons.length).toBe(entries.length);
+    // Click every row so every Row<N> component's onClick arrow gets
+    // executed — otherwise unclicked rows' onClick={() => onPick?.(...)}
+    // stays uncovered.
+    for (const btn of rowButtons) fireEvent.click(btn);
+    expect(onSelect).toHaveBeenCalledTimes(entries.length);
   });`,
     )
     .join('\n\n');
@@ -545,7 +607,6 @@ ${importLines}
 import { seedEntries } from '../test-helpers.js';
 
 afterEach(() => cleanup());
-void seedEntries;
 
 describe('spec-${specId}', () => {
 ${componentTests}
@@ -553,6 +614,87 @@ ${componentTests}
 `,
   );
 }
+
+// ============================================================================
+// SHARED EXHAUSTIVE SPEC  — covers kernel + every shared-<i>
+// ============================================================================
+//
+// Exercises the code the per-feature specs don't:
+//   - kernel: ok / err / isOk / unwrap (success + throw paths)
+//   - shared-<i>: process<i> with items of every tag (hits every case),
+//                 helper<i>_<k> for every k (0..7), registry<i>.size
+//
+// A single spec so the shared modules only need one warm invocation, not
+// one per per-feature spec.
+
+const sharedSpecImports = [
+  `import { ok, err, isOk, unwrap } from './shared/kernel.js';`,
+];
+for (let i = 1; i <= sharedModCount; i++) {
+  const name = `shared-${String(i).padStart(2, '0')}`;
+  const helpers = Array.from({ length: 8 }, (_, k) => `helper${i}_${k}`).join(
+    ', ',
+  );
+  sharedSpecImports.push(
+    `import { process${i}, registry${i}, ${helpers} } from './shared/${name}.js';`,
+  );
+  sharedSpecImports.push(
+    `import type { Level${i} } from './shared/${name}.js';`,
+  );
+}
+
+const sharedProcessTests = Array.from({ length: sharedModCount }, (_, ix) => {
+  const i = ix + 1;
+  // Build an array of items with tag 'level-1' .. 'level-i' so the switch
+  // inside process<i> visits every case.
+  const itemLines = Array.from({ length: i }, (_, k) => {
+    const level = k + 1;
+    return level === 1
+      ? `      { tag: 'level-1', payload: 'p' } as unknown as Level${i},`
+      : `      { tag: 'level-${level}', depth: ${level}, nested: {} } as unknown as Level${i},`;
+  }).join('\n');
+  const helperExpects = Array.from(
+    { length: 8 },
+    (_, k) => `    expect(helper${i}_${k}(1)).toBe(1 + ${i * k});`,
+  ).join('\n');
+  return `  it('shared-${String(i).padStart(2, '0')}: process${i} covers every level; helpers; registry', () => {
+    const items: Level${i}[] = [
+${itemLines}
+    ];
+    const nonEmpty = process${i}(items);
+    expect(nonEmpty.ok).toBe(true);
+    if (nonEmpty.ok) expect(nonEmpty.value).toBeGreaterThan(0);
+
+    const empty = process${i}([]);
+    expect(empty.ok).toBe(false);
+
+    expect(registry${i}.size).toBe(0);
+
+${helperExpects}
+  });`;
+}).join('\n\n');
+
+writeFileSync(
+  join(outRoot, 'shared.spec.ts'),
+  `${sharedSpecImports.join('\n')}
+
+describe('kernel', () => {
+  it('ok / err / isOk / unwrap — both branches', () => {
+    const good = ok(42);
+    const bad = err(new Error('boom'));
+
+    expect(isOk(good)).toBe(true);
+    expect(isOk(bad)).toBe(false);
+    expect(unwrap(good)).toBe(42);
+    expect(() => unwrap(bad)).toThrow('boom');
+  });
+});
+
+describe('shared modules', () => {
+${sharedProcessTests}
+});
+`,
+);
 
 // ============================================================================
 // PUBLIC BARREL
@@ -569,7 +711,7 @@ writeFileSync(
 );
 
 console.log(
-  `Done. Wrote ${featureCount} features (${featureCount * 5} feature files) + ${specCount} spec files.`,
+  `Done. Wrote ${featureCount} features (${featureCount * 5} feature files) + ${specCount} spec files (+ shared.spec.ts).`,
 );
 console.log(
   `Shared layer: ${sharedModCount + 2} files. Each feature cross-imports from ${crossLinks} others.`,

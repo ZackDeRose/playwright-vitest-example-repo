@@ -46,9 +46,14 @@ export function summarizeFeature0058(
   void summarizeFeature0012;
   // Reach into a cross-linked feature to force transitive transform of Feature0019.
   void summarizeFeature0019;
-  const processed = process8([]);
-  void unwrap;
-  return `Feature0058: ${entries.length} entries, avg=${avg.toFixed(1)}, processed=${processed.ok ? processed.value : 'err'}`;
+  // Feed a non-empty seed so process<N> lands in "ok" — combined with
+  // "unwrap" this keeps summarize branch-free (no ternary on processed.ok).
+  const processed = unwrap(
+    process8([
+      { tag: 'level-1', payload: 'seed' } as unknown as Parameters<typeof process8>[0][number],
+    ]),
+  );
+  return `Feature0058: ${entries.length} entries, avg=${avg.toFixed(1)}, processed=${processed}`;
 }
 
 export function reduceFeature0058(

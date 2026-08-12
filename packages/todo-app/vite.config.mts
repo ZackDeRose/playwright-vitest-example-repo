@@ -55,6 +55,7 @@ export default defineConfig(() => ({
         'src/**/*.{spec,test}.{ts,tsx}',
         'src/main.tsx',
         'src/test-setup.ts',
+        'src/**/index.ts',
       ],
     },
   },
