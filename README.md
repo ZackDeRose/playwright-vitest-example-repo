@@ -8,8 +8,8 @@ apps built with Vite:
 2. **A custom Nx atomizer plugin that creates one target per Playwright test**
    (finer-grained than the official `@nx/playwright/plugin`, which atomizes
    per spec file).
-3. **The `@nx/vitest` atomizer with a coverage-stitching step** that merges
-   per-file coverage JSON into a single consolidated report.
+3. **A per-project vitest coverage atomizer, stitching, and a warm-cache
+   task** that shares vitest's transform cache across Nx Agents.
 
 The example app is a real (tiny) Todo app; the tests really exercise it.
 
@@ -20,7 +20,7 @@ The example app is a real (tiny) Todo app; the tests really exercise it.
 | `@org/todo-app`      | `packages/todo-app`         | React + Vite app (the Todo UI)                                |
 | `@org/todo-utils`    | `packages/todo-utils`       | Tiny helper library consumed by the app                       |
 | `@org/todo-app-e2e`  | `packages/todo-app-e2e`     | Playwright e2e tests                                          |
-| `@org/big-lib`       | `packages/big-lib`          | **Generated** library (~260 files) for measuring vitest perf  |
+| `@org/big-lib`       | `packages/big-lib`          | Generated library used for stressing the vitest cache (see `tools/gen-big-lib`) |
 
 Custom tooling lives under `tools/`:
 
@@ -134,191 +134,116 @@ npx nx show project @org/todo-app-e2e --web
 
 ---
 
-## 3. Per-project vitest coverage atomizer + stitching
+## 3. Per-project vitest coverage atomizer, stitching, and a warm-cache task
 
 **Where:** `tools/nx-vitest-coverage/src/index.js` (plugin) +
-`tools/nx-vitest-coverage/src/merge.js` (merger).
+`tools/nx-vitest-coverage/src/merge.js` (merger) + one
+`src/warm-cache.spec.ts` per project.
 
-`@nx/vitest` already atomizes vitest at the spec-file level (its
-`test-ci--<spec>` targets), but has no notion of coverage. Enabling coverage
-in the vite config globally doesn't work — each atomized run writes to the
-same `reportsDirectory` and clobbers the previous one, so "the last spec to
-finish" wins. This repo adds a custom plugin that fixes that.
+The official `@nx/vitest` plugin already atomizes vitest at the spec-file
+level (its `test-ci--<spec>` targets), but it leaves two problems on the
+table that get worse the more you atomize:
 
-For every project with a vitest config, the plugin emits three related
-targets:
+1. **No notion of coverage.** Turning coverage on in the vite config
+   doesn't work with atomization — every atomized run writes to the same
+   `reportsDirectory` and clobbers the previous one, so "the last spec
+   to finish" wins.
+2. **A hard per-invocation floor.** Every `vitest run` invocation pays
+   ~1 s for node startup + Vite server creation + plugin resolution +
+   jsdom setup, and then re-transforms every module its spec touches. On
+   a CI run distributed across N Nx Agents, every agent pays that
+   cold-start cost separately.
 
-| Target                     | What it does                                                                                                     |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `test-cov--<spec>`         | One per spec. Runs `vitest run <spec> --coverage --coverage.reportsDirectory=test-output/coverage/<unique-slug>`. |
-| `test-cov--merge`          | Reads every per-spec `coverage-final.json` for THIS project, stitches with `istanbul-lib-coverage`, writes reports to `test-output/coverage/_merged/`. `dependsOn` all the per-spec targets. |
-| `test-cov`                 | `nx:noop` aggregate. `dependsOn: [test-cov--merge]`. This is what you run.                                       |
+The `nx-vitest-coverage` plugin closes both. For every project with a
+vitest config it emits:
 
-Because each per-spec target has an explicit `--coverage.reportsDirectory`
-under its own slug, they can't clobber each other. Because coverage lives
-under each **project**'s `test-output/coverage/`, coverage is a
-project-scoped concern (not a workspace one) — different projects can be
-run, cached, and reported on independently.
+| Target                | What it does |
+| --------------------- | ------------ |
+| `test-cov--<spec>`    | One per spec. Runs `vitest run <spec> --coverage --coverage.reportsDirectory=test-output/coverage/<unique-slug>` — explicit per-target output dir so runs can't clobber. |
+| `test-cov--warm`      | Runs vitest against `src/warm-cache.spec.ts` (see below). Populates the fs module cache. Declares the cache dir as an Nx output. |
+| `test-cov--merge`     | Reads every per-spec `coverage-final.json` and stitches them with `istanbul-lib-coverage` into `test-output/coverage/_merged/` (html + lcov + json + text-summary). |
+| `test-cov`            | `nx:noop` aggregate. `dependsOn: [test-cov--merge]`, which transitively pulls in every per-spec target and the warm task. This is what you run. |
 
-Try it:
+Every `test-cov--<spec>` also `dependsOn: [test-cov--warm]`, so real spec
+runs never start on a cold cache.
+
+### The `experimental.fsModuleCache` mechanism
+
+Vitest's persistent module-transform cache is guarded behind
+`experimental.fsModuleCache: true` (a beta flag as of vitest 4.x). When
+on, each transformed module is written to disk keyed by content hash and
+served from that disk cache on subsequent runs, so vitest skips the
+esbuild transform when a module hasn't changed.
+
+By default the cache lives under `node_modules/.experimental-vitest-cache/`.
+Each vite config in this repo overrides that with:
+
+```ts
+experimental: {
+  fsModuleCache: process.env['VITEST_FS_CACHE'] !== '0',
+  fsModuleCachePath: 'test-output/.vitest-cache',
+},
+```
+
+That relocation is deliberate — moving the cache **inside the project**
+means Nx can capture the directory as a task output, and Nx Cloud can
+share it across agents like any other cached artifact. (Set
+`VITEST_FS_CACHE=0` to A/B the cache off for measurement without editing
+the config.)
+
+The savings the cache gives you per invocation are bounded by
+`sum(transform time for every module reachable from the spec)`. Small on
+tiny projects; substantial on projects with deep shared graphs and
+JSX/TSX-heavy trees.
+
+### The `test-cov--warm` task and cross-agent sharing
+
+Even with the fs cache enabled, the FIRST vitest run on any given machine
+pays the full cold-cache cost — it's the one that populates the cache.
+On a 30-agent CI run distributing per-spec targets, that's 30 cold-cache
+invocations.
+
+The warm task is the fix:
+
+- **`src/warm-cache.spec.ts`** in each project imports the library's
+  public barrel plus test-time modules (`@testing-library/react`,
+  jest-dom setup), so one vitest invocation against it forces esbuild to
+  transform every module any real spec will reach. Each transform lands
+  in `test-output/.vitest-cache/`.
+- **`test-cov--warm`** runs that spec once and declares
+  `{projectRoot}/test-output/.vitest-cache` as an Nx `outputs` entry.
+  Nx captures the populated cache; Nx Cloud uploads it to the remote
+  cache like any other task output.
+- On subsequent runs — or on any other Nx Agent — the warm task is a
+  cache HIT. Nx restores the entire cache directory in a few hundred
+  milliseconds. Every downstream `test-cov--<spec>` then starts with a
+  fully populated fs cache and skips the transform step entirely.
+
+The plugin recognizes the warm spec by naming convention (configurable
+via the `warmSpecPattern` option) and excludes it from per-spec target
+generation, so it doesn't get its own `test-cov--<spec>` target — it's
+only ever run through `test-cov--warm`.
+
+**Caveat:** vitest hashes cache entries by absolute module `id`. Nx
+Cloud Agents that check out to different absolute paths
+(`/root/workspace` vs `/home/agent/workspace`) will miss on the restored
+entries. Most agent fleets use a consistent workspace root, but measure
+in your CI before relying on it.
+
+### Try it
 
 ```sh
-# Runs every test-cov--<spec> for todo-app (unique coverage dir per spec),
-# then stitches into packages/todo-app/test-output/coverage/_merged/
+# One project: runs every test-cov--<spec>, warms once, stitches coverage
 npx nx run @org/todo-app:test-cov
 open packages/todo-app/test-output/coverage/_merged/index.html
 
-# Same for the library
-npx nx run @org/todo-utils:test-cov
+# All projects at once (parallel where possible)
+npx nx run-many -t test-cov
 ```
-
-On Nx Agents you'd run `nx run-many -t test-cov` and the per-spec targets
-distribute across machines; the merge is a fast pure-JS pass at the end.
 
 Spec discovery uses vitest's own `createVitest` +
 `getRelevantTestSpecifications` (same as `@nx/vitest`), so `include` /
-`exclude` in the vitest config is respected.
-
----
-
-## 4. Vitest atomization performance — `@org/big-lib`
-
-`packages/big-lib` is a **generated** library that exists so we can measure
-vitest atomization overhead — specifically, whether
-`experimental.fsModuleCache` actually rescues per-file atomization.
-
-The generator (`tools/gen-big-lib/generate.js`) is idempotent and tunable
-via env vars:
-
-| Env var                | Default | Effect                                                                                                                                        |
-| ---------------------- | ------: | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `BIG_LIB_FEATURES`     |    `60` | Number of self-contained feature modules (each = component.tsx + logic.ts + types.ts + hooks.ts + index).                                     |
-| `BIG_LIB_SPECS`        |    `20` | Number of spec files.                                                                                                                          |
-| `BIG_LIB_IMPORTS`      |     `8` | Features each spec directly imports.                                                                                                          |
-| `BIG_LIB_CROSS_LINKS`  |     `3` | Features each feature cross-imports from — adds depth to the graph.                                                                          |
-| `BIG_LIB_SHARED_MODS`  |     `8` | Modules in the shared layer (kernel + shared-01…). Every feature imports from every shared module.                                            |
-| `BIG_LIB_LOC_MULT`     |     `1` | Multiplier for per-component padding (row helpers, JSX volume).                                                                                |
-
-`packages/big-lib/vite.config.mts` also honors `VITEST_FS_CACHE=0` to
-disable the fs cache for A/B measurements without editing the config.
-
-### The measurements that actually matter
-
-The fs cache's contribution scales with per-spec transform work. Same
-machine (Apple silicon), same 30 (or 20) sequential per-spec vitest
-invocations, only difference is `VITEST_FS_CACHE=0` on the "off" runs:
-
-| Scale     | Files | Tests | Loop, cache ON | Loop, cache OFF | Savings | % faster |
-| --------- | ----: | ----: | -------------: | --------------: | ------: | -------: |
-| Defaults  |   334 |   320 |   32.1s (×20) |          38.1s |    6.0s |     16 % |
-| Cranked   |   806 |  1500 |   49.2s (×30) |          61.8s |   12.6s |     20 % |
-| **Mega**  |  1596 |  4800 |   66.5s (×30) |         134.0s | **67.5s** | **50 %** |
-
-The isolated per-invocation contribution (same spec, OS filesystem cache
-warm both times, only fs cache toggled — the cleanest measure of what the
-cache does per run):
-
-| Scale    | wall, fs cache present | wall, fs cache deleted | per-invocation savings |
-| -------- | ---------------------: | ---------------------: | ---------------------: |
-| Defaults |                  1.39s |                  1.51s |                ~120 ms |
-| Cranked  |                  1.50s |                  2.04s |                ~540 ms |
-| Mega     |                  2.00s |                  4.08s |               **~2.1 s** |
-
-At mega scale the cache LITERALLY halves per-invocation wall time.
-
-Scale definitions:
-
-- **Defaults**: 60 features, 20 specs, 8 imports/spec, 3 cross-links, 8 shared, LOC×1
-- **Cranked**: `BIG_LIB_FEATURES=150 BIG_LIB_SPECS=30 BIG_LIB_IMPORTS=25 BIG_LIB_CROSS_LINKS=8 BIG_LIB_SHARED_MODS=20 BIG_LIB_LOC_MULT=3`
-- **Mega**:    `BIG_LIB_FEATURES=300 BIG_LIB_SPECS=30 BIG_LIB_IMPORTS=80 BIG_LIB_CROSS_LINKS=20 BIG_LIB_SHARED_MODS=60 BIG_LIB_LOC_MULT=10`  (17 MB of source, 4800 tests)
-
-Reproduce (regen at mega, then loop cache-on vs cache-off):
-
-```sh
-BIG_LIB_FEATURES=300 BIG_LIB_SPECS=30 BIG_LIB_IMPORTS=80 \
-BIG_LIB_CROSS_LINKS=20 BIG_LIB_SHARED_MODS=60 BIG_LIB_LOC_MULT=10 \
-  node tools/gen-big-lib/generate.js
-
-cd packages/big-lib
-rm -rf ../../node_modules/.experimental-vitest-cache
-
-time (for i in $(seq 1 30); do
-  s=$(printf 'spec-%04d' $i)
-  npx vitest run src/lib/generated/specs/$s.spec.tsx > /dev/null 2>&1
-done)
-
-rm -rf ../../node_modules/.experimental-vitest-cache
-time (for i in $(seq 1 30); do
-  s=$(printf 'spec-%04d' $i)
-  VITEST_FS_CACHE=0 npx vitest run src/lib/generated/specs/$s.spec.tsx > /dev/null 2>&1
-done)
-```
-
-### The `test-cov--warm` task — sharing the fs cache across Nx Agents
-
-Even with `experimental.fsModuleCache` on, the FIRST spec to run on any
-given machine (or Nx Agent) still pays the full cold-cache cost — it's
-the one that populates the cache dir. On a 30-agent Nx Cloud run,
-that's 30× cold-cache invocations.
-
-The `nx-vitest-coverage` plugin adds a **`test-cov--warm` target** to
-close this gap:
-
-- A checked-in `src/warm-cache.spec.ts` imports the library's public
-  barrel plus test-time modules (`@testing-library/react`, jest-dom
-  setup), so a single vitest run against it transforms every module
-  any real spec will reach.
-- Vitest's fs cache is redirected to `test-output/.vitest-cache`
-  (inside the project, not `node_modules`) via
-  `experimental.fsModuleCachePath`.
-- The warm target declares that dir as an Nx `outputs` entry, so Nx
-  captures the populated cache and — on Nx Cloud — shares it as a
-  remote-cache artifact across every agent.
-- Every `test-cov--<spec>` target `dependsOn: [test-cov--warm]`, so
-  before any real spec runs, the cache is either freshly generated or
-  restored from remote cache.
-
-Measured at mega scale (17 MB of source, 1596 files):
-
-| Warm task scenario                                            |    Wall |
-| ------------------------------------------------------------- | ------: |
-| Fresh generation (cold, no Nx cache hit)                      |  ~7.0s |
-| Restored from Nx cache (`Cache: 1/1 hit`, populates 1566 entries) | **261 ms** |
-
-That 261 ms is what every Nx Agent past the first pays, instead of the
-7 s cold cost — and each of that agent's per-spec runs then starts at
-~2 s wall instead of ~4 s.
-
-Caveat: vitest hashes cache entries by absolute module `id`. Nx Cloud
-Agents that check out to different absolute paths (`/root/workspace`
-vs `/home/agent/workspace`) will get cache misses on the restored
-entries. Most agent fleets use a consistent workspace root, but
-measure this in your CI before promising the win.
-
-### What this means for the "should we atomize vitest?" question
-
-- **There is a hard per-invocation floor** (~1 s — node startup + vitest
-  bootstrap + Vite server creation + plugin resolution + jsdom setup).
-  No cache eliminates it.
-- **`experimental.fsModuleCache` scales with per-spec transform work.**
-  Small projects: 15–20 % faster (nice-to-have). Large projects with deep
-  shared graphs and JSX-heavy trees: **cache halves per-invocation wall
-  time** at mega scale. Turn it on; the beta caveat is real but the
-  ceiling is high enough on real projects to be worth the risk.
-- **`--coverage` compounds atomization cost.** V8's `convertCoverage`
-  step re-invokes the vitest transform pipeline once per covered file,
-  per invocation. The fs cache reduces the transforms feeding into it,
-  but the per-file remap is still per-invocation.
-- **Sweet spot for atomization is coarser than per-file.** Sharding
-  (`--shard`) across a few processes amortizes the per-invocation floor
-  much better than per-file targets. Per-file atomization makes sense
-  when you need Nx Agent–grade retry granularity or flakiness isolation,
-  not for raw wall-clock speed.
-
-Source-code investigation (per-invocation vitest cost, what's cached,
-coverage-v8's remap step) lives in the git history — see the commit that
-adds this section for citations into `vitest/dist/chunks/cli-api.*.js` and
-`@vitest/coverage-v8/dist/provider.js`.
+`exclude` in each project's vitest config is respected.
 
 ---
 
@@ -327,6 +252,9 @@ adds this section for citations into `vitest/dist/chunks/cli-api.*.js` and
 ```sh
 # Unit tests (holistic, one project at a time)
 npx nx run @org/todo-app:test
+
+# Atomized unit tests + warm + stitched coverage, across every project
+npx nx run-many -t test-cov
 
 # E2E (build → vite preview → playwright test)
 npx nx run @org/todo-app-e2e:e2e
