@@ -254,6 +254,47 @@ time (for i in $(seq 1 30); do
 done)
 ```
 
+### The `test-cov--warm` task — sharing the fs cache across Nx Agents
+
+Even with `experimental.fsModuleCache` on, the FIRST spec to run on any
+given machine (or Nx Agent) still pays the full cold-cache cost — it's
+the one that populates the cache dir. On a 30-agent Nx Cloud run,
+that's 30× cold-cache invocations.
+
+The `nx-vitest-coverage` plugin adds a **`test-cov--warm` target** to
+close this gap:
+
+- A checked-in `src/warm-cache.spec.ts` imports the library's public
+  barrel plus test-time modules (`@testing-library/react`, jest-dom
+  setup), so a single vitest run against it transforms every module
+  any real spec will reach.
+- Vitest's fs cache is redirected to `test-output/.vitest-cache`
+  (inside the project, not `node_modules`) via
+  `experimental.fsModuleCachePath`.
+- The warm target declares that dir as an Nx `outputs` entry, so Nx
+  captures the populated cache and — on Nx Cloud — shares it as a
+  remote-cache artifact across every agent.
+- Every `test-cov--<spec>` target `dependsOn: [test-cov--warm]`, so
+  before any real spec runs, the cache is either freshly generated or
+  restored from remote cache.
+
+Measured at mega scale (17 MB of source, 1596 files):
+
+| Warm task scenario                                            |    Wall |
+| ------------------------------------------------------------- | ------: |
+| Fresh generation (cold, no Nx cache hit)                      |  ~7.0s |
+| Restored from Nx cache (`Cache: 1/1 hit`, populates 1566 entries) | **261 ms** |
+
+That 261 ms is what every Nx Agent past the first pays, instead of the
+7 s cold cost — and each of that agent's per-spec runs then starts at
+~2 s wall instead of ~4 s.
+
+Caveat: vitest hashes cache entries by absolute module `id`. Nx Cloud
+Agents that check out to different absolute paths (`/root/workspace`
+vs `/home/agent/workspace`) will get cache misses on the restored
+entries. Most agent fleets use a consistent workspace root, but
+measure this in your CI before promising the win.
+
 ### What this means for the "should we atomize vitest?" question
 
 - **There is a hard per-invocation floor** (~1 s — node startup + vitest

@@ -61,6 +61,13 @@ export default defineConfig(() => ({
         'src/test-setup.ts',
       ],
     },
-    experimental: { fsModuleCache: process.env['VITEST_FS_CACHE'] !== '0' },
+    // Point the fs cache at a location INSIDE the project (rather than
+    // `node_modules/.experimental-vitest-cache/` which Nx can't easily
+    // capture) so a `test-cov--warm` task can declare it as an output
+    // and Nx (Cloud) can share the pre-populated cache across agents.
+    experimental: {
+      fsModuleCache: process.env['VITEST_FS_CACHE'] !== '0',
+      fsModuleCachePath: 'test-output/.vitest-cache',
+    },
   },
 }));

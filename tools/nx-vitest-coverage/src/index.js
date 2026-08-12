@@ -38,13 +38,18 @@ const mergeScriptPath = resolve(__dirname, 'merge.js');
 
 /**
  * @param {string} configFilePath
- * @param {{targetNamePrefix?: string; coverageDirName?: string}} options
+ * @param {{targetNamePrefix?: string; coverageDirName?: string; cacheDirName?: string; warmSpecPattern?: string}} options
  * @param {{workspaceRoot: string}} context
  */
 async function createNodesInternal(configFilePath, options, context) {
   const prefix = options?.targetNamePrefix ?? 'test-cov';
   const coverageDirName = options?.coverageDirName ?? 'test-output/coverage';
+  const cacheDirName = options?.cacheDirName ?? 'test-output/.vitest-cache';
+  const warmSpecRegex = new RegExp(
+    options?.warmSpecPattern ?? '(^|/)warm-cache\\.spec\\.[cm]?[jt]sx?$',
+  );
   const mergeTargetName = `${prefix}--merge`;
+  const warmTargetName = `${prefix}--warm`;
 
   const projectRoot = dirname(configFilePath);
   const absProjectRoot = join(context.workspaceRoot, projectRoot);
@@ -55,8 +60,12 @@ async function createNodesInternal(configFilePath, options, context) {
     return {};
   }
 
-  const specs = await listVitestSpecs(absProjectRoot);
-  if (specs.length === 0) return {};
+  const allSpecs = await listVitestSpecs(absProjectRoot);
+  if (allSpecs.length === 0) return {};
+
+  // Partition into warm specs (excluded from per-spec atomizer) and normal specs.
+  const warmSpecs = allSpecs.filter((s) => warmSpecRegex.test(s));
+  const specs = allSpecs.filter((s) => !warmSpecRegex.test(s));
 
   const mergeScriptRelative = relative(absProjectRoot, mergeScriptPath).replace(
     /\\/g,
@@ -68,10 +77,43 @@ async function createNodesInternal(configFilePath, options, context) {
   /** @type {Array<{target: string; params: 'forward'}>} */
   const perSpecDeps = [];
 
+  // Warm target — runs vitest against the warm spec(s), whose only job is
+  // to import the barrel and thus trigger transform of every reachable
+  // user module. Declaring the fs cache dir as an Nx `outputs` entry means
+  // Nx (Cloud) captures the populated cache and can restore it on other
+  // agents, so the second, third, Nth agent to start per-spec work never
+  // pays the cold-cache cost.
+  if (warmSpecs.length > 0) {
+    targets[warmTargetName] = {
+      command: `vitest run ${warmSpecs.join(' ')}`,
+      options: { cwd: projectRoot },
+      cache: true,
+      inputs: [
+        'default',
+        '^production',
+        { externalDependencies: ['vitest', '@vitest/coverage-v8'] },
+      ],
+      outputs: [`{projectRoot}/${cacheDirName}`],
+      metadata: {
+        technologies: ['vitest'],
+        description:
+          'Warms the vitest fs module cache by importing the project barrel and running one trivial test. Every per-spec test-cov target dependsOn this, so they start with the cache pre-populated (fresh or restored from Nx Cloud).',
+      },
+    };
+  }
+
   for (const relSpec of specs) {
     const specSlug = slug(relSpec);
     const targetName = `${prefix}--${relSpec}`;
     const covDir = `${coverageDirName}/${specSlug}`;
+
+    /** @type {Array<any>} */
+    const dependsOn = [];
+    if (warmSpecs.length > 0) {
+      // `params: 'ignore'` — the warm target doesn't need our --coverage
+      // options forwarded; it isn't collecting coverage.
+      dependsOn.push({ target: warmTargetName, params: 'ignore' });
+    }
 
     targets[targetName] = {
       // Explicit per-target coverage output dir — no relying on config-side
@@ -92,6 +134,7 @@ async function createNodesInternal(configFilePath, options, context) {
         },
       ],
       outputs: [`{projectRoot}/${covDir}`],
+      ...(dependsOn.length > 0 ? { dependsOn } : {}),
       metadata: {
         technologies: ['vitest'],
         description: `Run vitest for ${relSpec} with coverage (writes to ${covDir}).`,
