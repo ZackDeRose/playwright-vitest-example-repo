@@ -1,0 +1,9 @@
+{
+  "name": "@org/todo-utils",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "packages/todo-utils/src",
+  "projectType": "library",
+  "tags": [],
+  "// targets": "to see all targets run: nx show project @org/todo-utils --web",
+  "targets": {}
+}

@@ -1,0 +1,34 @@
+{
+  "name": "@org/todo-app-e2e",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "packages/todo-app-e2e/src",
+  "projectType": "application",
+  "implicitDependencies": ["@org/todo-app"],
+  "// targets": "The `e2e` target is inferred by @nx/playwright/plugin. We only override dependsOn so it always builds the app first.",
+  "targets": {
+    "e2e": {
+      "dependsOn": [
+        {
+          "projects": ["@org/todo-app"],
+          "target": "build"
+        }
+      ]
+    },
+    "e2e-ci--**/**": {
+      "dependsOn": [
+        {
+          "projects": ["@org/todo-app"],
+          "target": "build"
+        }
+      ]
+    },
+    "e2e-per-test--**/**": {
+      "dependsOn": [
+        {
+          "projects": ["@org/todo-app"],
+          "target": "build"
+        }
+      ]
+    }
+  }
+}
